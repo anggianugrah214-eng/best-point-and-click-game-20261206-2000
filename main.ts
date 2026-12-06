@@ -12,7 +12,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +26,115 @@ mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+
+// ---- the entry must be whole before the dossier is built ----
+//
+// The dossier only describes what sits in /output; it never checks the game
+// can actually be played to its end. This pass reads the copied game back
+// and proves the pieces are there: real screenshots, a page that loads only
+// files inside game/, and the hotspots, inventory objects and story beats
+// the puzzle runs on. A missing piece is a broken entry, so the first
+// problem found stops the run loudly instead of handing in a game that
+// cannot be finished.
+
+/** Hotspots the room must offer, in Tab order. */
+const NEEDED_HOTSPOTS = ['lamp', 'oilcan', 'drawer', 'miso', 'logbook', 'window'];
+/** The two objects the inventory can ever hold. */
+const NEEDED_ITEMS = ['oil', 'matches'];
+/** Story beats the puzzle's turns depend on. */
+const NEEDED_BEATS = ['lampDark', 'lampOiled', 'lampDryMatch', 'lampLit', 'winLine', 'oilCanTake'];
+
+/** Every problem this entry has, one line each; empty when it is whole. */
+function entryFaults(dir: string): string[] {
+  const faults: string[] = [];
+  const readText = (path: string): string | undefined => {
+    try {
+      return readFileSync(path, 'utf8');
+    } catch {
+      return undefined;
+    }
+  };
+
+  // screenshots/: 3 or 4 real, non-empty JPEG or PNG images.
+  const shotsDir = join(dir, 'screenshots');
+  let shots: string[] = [];
+  try {
+    shots = readdirSync(shotsDir).filter((name) => !name.startsWith('.')).sort();
+  } catch {
+    faults.push('screenshots/ cannot be read');
+  }
+  if (shots.length < 3 || shots.length > 4) faults.push(`screenshots/ holds ${shots.length} images, expected 3 or 4`);
+  for (const shot of shots) {
+    const shotPath = join(shotsDir, shot);
+    let size = 0;
+    try {
+      size = lstatSync(shotPath).size;
+    } catch {
+      faults.push(`screenshots/${shot} cannot be read`);
+      continue;
+    }
+    if (size === 0) faults.push(`screenshots/${shot} is empty`);
+    const magic = Buffer.alloc(8);
+    const handle = openSync(shotPath, 'r');
+    try {
+      readSync(handle, magic, 0, 8, 0);
+    } finally {
+      closeSync(handle);
+    }
+    const isJpeg = magic[0] === 0xff && magic[1] === 0xd8 && magic[2] === 0xff;
+    const isPng = magic[0] === 0x89 && magic[1] === 0x50 && magic[2] === 0x4e && magic[3] === 0x47;
+    if (!isJpeg && !isPng) faults.push(`screenshots/${shot} is neither a JPEG nor a PNG`);
+  }
+
+  // game/index.html: the page, loading only files inside game/.
+  const page = readText(join(dir, 'game', 'index.html'));
+  if (page === undefined) {
+    faults.push('game/index.html is missing');
+  } else {
+    if (!page.includes('./src/main.js')) faults.push('game/index.html does not load ./src/main.js');
+    for (const found of page.matchAll(/(?:src|href)\s*=\s*"([^"]+)"/g)) {
+      const ref = found[1]!;
+      const offsite = /^(?:https?:)?\/\//.test(ref) || (/^[a-z][a-z0-9+.-]*:/i.test(ref) && !ref.startsWith('data:'));
+      if (offsite) faults.push(`game/index.html reaches outside game/: ${ref}`);
+      if (ref.startsWith('..')) faults.push(`game/index.html climbs out of game/: ${ref}`);
+    }
+  }
+
+  // game/src/world.js: every hotspot and every inventory object.
+  const world = readText(join(dir, 'game', 'src', 'world.js'));
+  if (world === undefined) {
+    faults.push('game/src/world.js is missing');
+  } else {
+    for (const id of NEEDED_HOTSPOTS) {
+      if (!world.includes(`'${id}'`)) faults.push(`game/src/world.js has no hotspot '${id}'`);
+    }
+    for (const item of NEEDED_ITEMS) {
+      if (!world.includes(`'${item}'`)) faults.push(`game/src/world.js has no inventory item '${item}'`);
+    }
+  }
+
+  // game/src/story.js: the beats the puzzle's turns depend on.
+  const story = readText(join(dir, 'game', 'src', 'story.js'));
+  if (story === undefined) {
+    faults.push('game/src/story.js is missing');
+  } else {
+    for (const beat of NEEDED_BEATS) {
+      if (!new RegExp(`\\b${beat}\\s*:`).test(story)) faults.push(`game/src/story.js has no story beat '${beat}'`);
+    }
+  }
+
+  // game/src/main.js: the entry point the page loads.
+  if (readText(join(dir, 'game', 'src', 'main.js')) === undefined) faults.push('game/src/main.js is missing');
+
+  return faults;
+}
+
+const faults = entryFaults(out);
+if (faults.length > 0) {
+  console.error(`main.ts: entry incomplete (${faults.length === 1 ? '1 problem' : `${faults.length} problems`}):`);
+  for (const fault of faults) console.error(`  ${fault}`);
+  process.exit(1);
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
